@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Frame photo guide</title>
+<meta name="claude:search" content="A phone camera helper for taking a straight-on photo of a bicycle frame. It finds a ruler in the live view, estimates the distance to the bike, checks the phone is level, and tells the person when to take the shot. Looks like a simple camera app with a checklist.">
+<style>
+:root{--bg:#f2f4f1;--surf:#fff;--ink:#1c2420;--mute:#5d6b63;--line:#d3dad5;--ok:#1f7a4f;--warn:#b8650a;--bad:#b3362b;--acc:#1f7a4f;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#121815;--surf:#1b2420;--ink:#e8eee9;--mute:#97a59c;--line:#2d3a33;--ok:#4cc58a;--warn:#e0953f;--bad:#ef7a6e;--acc:#4cc58a;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#121815;--surf:#1b2420;--ink:#e8eee9;--mute:#97a59c;--line:#2d3a33;--ok:#4cc58a;--warn:#e0953f;--bad:#ef7a6e;--acc:#4cc58a;color-scheme:dark}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 ui-rounded,"Avenir Next",system-ui,sans-serif}
+main{max-width:640px;margin:0 auto;padding:14px}
+h1{font-size:1.35rem;margin:4px 0 2px}
+p{margin:0 0 10px;color:var(--mute)}
+.stage{position:relative;background:#000;border-radius:10px;overflow:hidden;min-height:180px}
+canvas{display:block;width:100%;height:auto}
+.hint{position:absolute;left:0;right:0;bottom:0;padding:8px 10px;background:rgba(0,0,0,.65);color:#fff;font-size:.9rem}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+label{font-size:.85rem;color:var(--mute);display:flex;flex-direction:column;gap:3px;flex:1;min-width:110px}
+input[type=number]{font:inherit;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--surf);color:var(--ink);width:100%}
+button,.btn{font:inherit;font-weight:600;padding:11px 14px;border-radius:8px;border:1px solid var(--line);background:var(--surf);color:var(--ink);cursor:pointer;text-align:center}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+button:disabled{opacity:.45}
+button:focus-visible,input:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.checks{list-style:none;margin:10px 0;padding:0;background:var(--surf);border:1px solid var(--line);border-radius:10px}
+.checks li{display:flex;gap:10px;align-items:center;padding:10px 12px;border-bottom:1px solid var(--line)}
+.checks li:last-child{border:0}
+.dot{width:14px;height:14px;border-radius:50%;background:var(--line);flex:none}
+.dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.bad{background:var(--bad)}
+.checks b{flex:1;font-weight:600}.checks span{color:var(--mute);font-size:.9rem;text-align:right}
+#result{display:none;background:var(--surf);border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:12px}
+#result img{width:100%;border-radius:8px}
+small{color:var(--mute)}
+</style>
+</head>
+<body>
+<main>
+<h1>Frame photo guide</h1>
+<p>Hold a yardstick or an extended tape measure flat against the frame’s top tube, then step back until every check turns green.</p>
+
+<div class="row">
+<button class="pri" id="start">Start camera</button>
+<label class="btn" style="flex:none;color:var(--ink)">Use a photo instead<input id="file" type="file" accept="image/*" hidden></label>
+</div>
+
+<div class="stage" id="stage"><canvas id="cv" width="640" height="480"></canvas><div class="hint" id="hint">Start the camera, then tap the ruler on screen.</div></div>
+
+<div class="row">
+<label>Stick or tape length (in)<input type="number" id="rl" value="36" min="1" step="0.5"></label>
+<label>Target distance (ft)<input type="number" id="td" value="12" min="3" step="1"></label>
+
+</div>
+<div class="row" id="zrow" style="display:none"><label>Zoom<input type="range" id="zoom"></label></div>
+
+<ul class="checks" id="checks"></ul>
+
+<div class="row">
+<button class="pri" id="cap" disabled>Take photo</button>
+<button id="cal" disabled>Calibrate at known distance</button>
+</div>
+<p><small>Calibrate once: set your zoom, stand a measured distance away (enter it as Target distance), keep the ruler in view, and tap Calibrate. Recalibrate if you change zoom.</small></p>
+
+<div id="result"></div>
+</main>
+
+<script>
+(function(){
+const $=id=>document.getElementById(id);
+const cv=$('cv'),ctx=cv.getContext('2d',{willReadFrequently:true});
+const W=640;
+let src=null,isVideo=false,stream=null,target=null,lastData=null,best=null,focal=null,pitch=null,fix=false;
+const rows=[['ruler','Ruler found'],['dist','Distance'],['pitch','Phone upright']];
+$('checks').innerHTML=rows.map(r=>`<li><i class="dot" id="d-${r[0]}"></i><b>${r[1]}</b><span id="t-${r[0]}">–</span></li>`).join('');
+function set(k,st,txt){$('d-'+k).className='dot '+st;$('t-'+k).textContent=txt}
+function hint(t){$('hint').textContent=t}
+try{const f=parseFloat(localStorage.getItem('fpg-focal'));if(f>0){focal=f;fix=true}}catch(e){}
+
+async function motionPerm(){
+  try{if(typeof DeviceMotionEvent!=='undefined'&&DeviceMotionEvent.requestPermission){await DeviceMotionEvent.requestPermission()}}catch(e){}
+  window.addEventListener('devicemotion',e=>{const a=e.accelerationIncludingGravity;if(!a||a.x==null)return;
+    pitch=Math.atan2(Math.abs(a.z),Math.hypot(a.x,a.y))*180/Math.PI});
+}
+$('start').onclick=async()=>{
+  await motionPerm();
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}},audio:false});
+    const v=document.createElement('video');v.playsInline=true;v.muted=true;v.srcObject=stream;await v.play();
+    src=v;isVideo=true;$('cap').disabled=false;$('cal').disabled=false;
+    const tr=stream.getVideoTracks()[0],c=tr.getCapabilities&&tr.getCapabilities();
+    if(c&&c.zoom){const z=$('zoom');z.min=c.zoom.min;z.max=c.zoom.max;z.step=c.zoom.step||0.1;z.value=c.zoom.min;$('zrow').style.display='flex';
+      z.oninput=()=>tr.applyConstraints({advanced:[{zoom:+z.value}]}).catch(()=>{})}
+    hint('Tap the ruler to teach the app its color.');
+  }catch(e){hint('Camera error: '+(e&&e.name)+'. Use “Use a photo instead”, or open this page directly in your phone’s browser.')}
+};
+$('file').onchange=e=>{const f=e.target.files[0];if(!f)return;const im=new Image();
+  im.onload=()=>{src=im;isVideo=false;$('cap').disabled=false;$('cal').disabled=false;hint('Tap the ruler to teach the app its color.')};im.src=URL.createObjectURL(f)};
+
+cv.addEventListener('pointerdown',e=>{
+  if(!lastData)return;const r=cv.getBoundingClientRect();
+  const x=Math.round((e.clientX-r.left)*cv.width/r.width),y=Math.round((e.clientY-r.top)*cv.height/r.height);
+  let R=0,G=0,B=0,n=0;
+  for(let dy=-3;dy<=3;dy++)for(let dx=-3;dx<=3;dx++){const xx=x+dx,yy=y+dy;if(xx<0||yy<0||xx>=cv.width||yy>=cv.height)continue;
+    const i=(yy*cv.width+xx)*4;R+=lastData[i];G+=lastData[i+1];B+=lastData[i+2];n++}
+  if(n){target=[R/n,G/n,B/n];hint('Looking for the ruler. If it picks up the wrong thing, tap the ruler again.')}
+});
+
+function analyze(d,w,h,thr){
+  const m=new Uint8Array(w*h),t2=thr*thr,[r0,g0,b0]=target;
+  for(let i=0,p=0;i<m.length;i++,p+=4){const a=d[p]-r0,b=d[p+1]-g0,c=d[p+2]-b0;if(a*a+b*b+c*c<t2)m[i]=1}
+  const seen=new Uint8Array(w*h),st=new Int32Array(w*h);let out=null;
+  for(let s=0;s<m.length;s++){
+    if(!m[s]||seen[s])continue;
+    let sp=0,n=0,sx=0,sy=0,sxx=0,sxy=0,syy=0;st[sp++]=s;seen[s]=1;
+    while(sp){const i=st[--sp],x=i%w,y=(i/w)|0;n++;sx+=x;sy+=y;sxx+=x*x;sxy+=x*y;syy+=y*y;
+      for(let dy=-2;dy<=2;dy++){const yy=y+dy;if(yy<0||yy>=h)continue;
+        for(let dx=-2;dx<=2;dx++){const xx=x+dx;if(xx<0||xx>=w)continue;const j=yy*w+xx;if(m[j]&&!seen[j]){seen[j]=1;st[sp++]=j}}}}
+    if(n<60)continue;
+    const mx=sx/n,my=sy/n,cxx=sxx/n-mx*mx,cyy=syy/n-my*my,cxy=sxy/n-mx*my;
+    const q=Math.sqrt((cxx-cyy)**2/4+cxy*cxy),l1=(cxx+cyy)/2+q,l2=Math.max((cxx+cyy)/2-q,.25);
+    const L=Math.sqrt(12*l1),Wd=Math.sqrt(12*l2);
+    if(L/Wd>6&&(!out||L>out.L))out={L,Wd,mx,my,ang:0.5*Math.atan2(2*cxy,cxx-cyy)};
+  }
+  return out;
+}
+
+function evaluate(){
+  const rl=+$('rl').value,tdIn=+$('td').value*12;
+  if(!best||!target){set('ruler',target?'bad':'warn',target?'Not seen':'Tap the ruler');set('dist','',"–");}
+  else{
+    const sw=(isVideo?src.videoWidth:src.naturalWidth)/cv.width,Lpx=best.L*sw,vw=isVideo?src.videoWidth:src.naturalWidth;
+    const f=focal||0.8*vw,dist=rl*f/Lpx,ratio=dist/tdIn;
+    set('ruler','ok',Math.round(Lpx)+' px long');
+    const ft=(dist/12).toFixed(1)+' ft'+(fix?'':' (uncalibrated)');
+    if(ratio<0.9)set('dist','warn',ft+': move back');else if(ratio>1.1)set('dist','warn',ft+': move closer');else set('dist','ok',ft);
+    
+    
+    best.px=Lpx;best.dist=dist;best.ok=ratio>=.9&&ratio<=1.1;
+  }
+  if(pitch==null)set('pitch','','no sensor');else set('pitch',pitch<=4?'ok':'warn',pitch.toFixed(1)+'° tilt'+(pitch<=4?'':': hold phone upright'));
+  const good=best&&best.ok&&(pitch==null||pitch<=4);
+  $('cap').style.outline=good?'3px solid var(--ok)':'none';
+}
+
+let last=0;
+function loop(t){
+  requestAnimationFrame(loop);
+  if(!src||t-last<150)return;last=t;
+  const vw=isVideo?src.videoWidth:src.naturalWidth,vh=isVideo?src.videoHeight:src.naturalHeight;
+  if(!vw)return;
+  const h=Math.round(W*vh/vw);if(cv.height!==h)cv.height=h;
+  ctx.drawImage(src,0,0,W,h);
+  lastData=ctx.getImageData(0,0,W,h).data;
+  best=null;if(target){for(const th of [45,70,30]){best=analyze(lastData,W,h,th);if(best)break}}
+  if(best){
+    const dx=Math.cos(best.ang)*best.L/2,dy=Math.sin(best.ang)*best.L/2;
+    ctx.lineWidth=3;ctx.strokeStyle='#ffd43b';ctx.beginPath();ctx.moveTo(best.mx-dx,best.my-dy);ctx.lineTo(best.mx+dx,best.my+dy);ctx.stroke();
+    ctx.fillStyle='#ffd43b';[-1,1].forEach(s=>{ctx.beginPath();ctx.arc(best.mx+s*dx,best.my+s*dy,5,0,7);ctx.fill()});
+  }
+  evaluate();
+}
+requestAnimationFrame(loop);
+
+$('cal').onclick=()=>{
+  if(!best){hint('Tap the ruler and wait until it is found, then calibrate.');return}
+  const vw=isVideo?src.videoWidth:src.naturalWidth,Lpx=best.L*vw/cv.width;
+  focal=Lpx*(+$('td').value*12)/(+$('rl').value);fix=true;
+  try{localStorage.setItem('fpg-focal',focal)}catch(e){}
+  hint('Calibrated for this zoom level.');
+};
+
+$('cap').onclick=()=>{
+  const vw=isVideo?src.videoWidth:src.naturalWidth,vh=isVideo?src.videoHeight:src.naturalHeight;
+  const c=document.createElement('canvas');c.width=vw;c.height=vh;c.getContext('2d').drawImage(src,0,0);
+  const url=c.toDataURL('image/jpeg',.92),r=$('result');
+  const info=best&&best.px?`Ruler: ${Math.round(best.px)} px for ${$('rl').value} in, so ${(best.px/$('rl').value).toFixed(1)} px per inch.<br>Distance about ${(best.dist/12).toFixed(1)} ft${pitch!=null?', phone '+pitch.toFixed(1)+'° tilted':''}.`:'No ruler measurement for this shot.';
+  r.style.display='block';r.innerHTML=`<img src="${url}" alt="Captured frame photo"><p style="margin-top:8px">${info}</p><small>Press and hold the photo to save it.</small>`;
+  r.scrollIntoView({behavior:'smooth'});
+};
+})();
+</script>
+</body>
+</html>
